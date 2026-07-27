@@ -5,10 +5,31 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
-#include <fstream>
+#include <cwchar>
+#include <cwctype>
 #include <iomanip>
+#include <initializer_list>
+#include <sstream>
 #include <string>
 #include <vector>
+
+
+// =========================================================
+// Constants
+// =========================================================
+
+constexpr const char* MOD_VERSION = "1.0.0";
+
+constexpr int32_t DEFAULT_BATTLE_LIMIT = 250;
+constexpr int32_t MINIMUM_BATTLE_LIMIT = 51;
+constexpr int32_t MAXIMUM_BATTLE_LIMIT = 5000;
+
+
+// =========================================================
+// Global module information
+// =========================================================
+
+static HMODULE g_thisModule = nullptr;
 
 
 // =========================================================
@@ -23,9 +44,12 @@ DWORD(WINAPI*)(DWORD, XINPUT_VIBRATION*);
 
 
 static HMODULE g_originalXInput = nullptr;
+
 static XInputGetStateFn g_originalGetState = nullptr;
 static XInputSetStateFn g_originalSetState = nullptr;
-static INIT_ONCE g_xinputInitOnce = INIT_ONCE_STATIC_INIT;
+
+static INIT_ONCE g_xinputInitOnce =
+INIT_ONCE_STATIC_INIT;
 
 
 static BOOL CALLBACK LoadOriginalXInput(
@@ -87,10 +111,20 @@ static bool EnsureOriginalXInputLoaded()
 
 
 extern "C" DWORD WINAPI XInputGetState(
-    DWORD userIndex,
-    XINPUT_STATE* state
+    _In_ DWORD userIndex,
+    _Out_ XINPUT_STATE* state
 )
 {
+    if (!state)
+        return ERROR_BAD_ARGUMENTS;
+
+    // Guarantees that the output parameter is initialized
+    // even if the original XInput DLL cannot be loaded.
+    ZeroMemory(
+        state,
+        sizeof(XINPUT_STATE)
+    );
+
     if (
         !EnsureOriginalXInputLoaded() ||
         !g_originalGetState
@@ -107,10 +141,13 @@ extern "C" DWORD WINAPI XInputGetState(
 
 
 extern "C" DWORD WINAPI XInputSetState(
-    DWORD userIndex,
-    XINPUT_VIBRATION* vibration
+    _In_ DWORD userIndex,
+    _In_ XINPUT_VIBRATION* vibration
 )
 {
+    if (!vibration)
+        return ERROR_BAD_ARGUMENTS;
+
     if (
         !EnsureOriginalXInputLoaded() ||
         !g_originalSetState
@@ -127,19 +164,322 @@ extern "C" DWORD WINAPI XInputSetState(
 
 
 // =========================================================
-// Logging
+// File paths
 // =========================================================
 
+static bool GetModuleDirectory(
+    std::wstring& directory
+)
+{
+    directory.clear();
+
+    if (!g_thisModule)
+        return false;
+
+    std::vector<wchar_t> pathBuffer(32768);
+
+    const DWORD length =
+        GetModuleFileNameW(
+            g_thisModule,
+            pathBuffer.data(),
+            static_cast<DWORD>(
+                pathBuffer.size()
+                )
+        );
+
+    if (
+        length == 0 ||
+        length >= pathBuffer.size()
+        )
+    {
+        return false;
+    }
+
+    std::wstring fullPath(
+        pathBuffer.data(),
+        length
+    );
+
+    const size_t separator =
+        fullPath.find_last_of(L"\\/");
+
+    if (separator == std::wstring::npos)
+        return false;
+
+    directory =
+        fullPath.substr(0, separator);
+
+    return true;
+}
+
+
+static bool BuildModuleFilePath(
+    const wchar_t* fileName,
+    std::wstring& filePath
+)
+{
+    filePath.clear();
+
+    if (!fileName || fileName[0] == L'\0')
+        return false;
+
+    std::wstring moduleDirectory;
+
+    if (!GetModuleDirectory(moduleDirectory))
+        return false;
+
+    filePath = moduleDirectory;
+    filePath += L"\\";
+    filePath += fileName;
+
+    return true;
+}
+
+
+// =========================================================
+// Robust logger
+// =========================================================
+
+static void ResetLogFile()
+{
+    std::wstring logPath;
+
+    if (
+        !BuildModuleFilePath(
+            L"CustomBattleLimit.log",
+            logPath
+        )
+        )
+    {
+        return;
+    }
+
+    HANDLE logFile =
+        CreateFileW(
+            logPath.c_str(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ |
+            FILE_SHARE_WRITE |
+            FILE_SHARE_DELETE,
+            nullptr,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr
+        );
+
+    if (logFile != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(logFile);
+    }
+}
+
 static void WriteLogLine(
-    std::ofstream& log,
     const std::string& message
 )
 {
-    if (!log.is_open())
+    std::wstring logPath;
+
+    if (
+        !BuildModuleFilePath(
+            L"CustomBattleLimit.log",
+            logPath
+        )
+        )
+    {
+        return;
+    }
+
+    HANDLE logFile =
+        CreateFileW(
+            logPath.c_str(),
+            FILE_APPEND_DATA,
+            FILE_SHARE_READ |
+            FILE_SHARE_WRITE |
+            FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr
+        );
+
+    if (logFile == INVALID_HANDLE_VALUE)
         return;
 
-    log << message << '\n';
-    log.flush();
+    std::string completeLine = message;
+    completeLine += "\r\n";
+
+    DWORD bytesWritten = 0;
+
+    WriteFile(
+        logFile,
+        completeLine.data(),
+        static_cast<DWORD>(
+            completeLine.size()
+            ),
+        &bytesWritten,
+        nullptr
+    );
+
+    FlushFileBuffers(logFile);
+    CloseHandle(logFile);
+}
+
+
+static std::string ToHexString(
+    uintptr_t value
+)
+{
+    std::ostringstream stream;
+
+    stream
+        << "0x"
+        << std::hex
+        << std::uppercase
+        << value;
+
+    return stream.str();
+}
+
+
+// =========================================================
+// Configuration
+// =========================================================
+
+enum class ConfigurationResult
+{
+    FileNotFound,
+    Valid,
+    Invalid
+};
+
+
+static bool ParseBattleLimit(
+    const wchar_t* text,
+    int32_t& result
+)
+{
+    result = DEFAULT_BATTLE_LIMIT;
+
+    if (!text || text[0] == L'\0')
+        return false;
+
+    wchar_t* endPointer = nullptr;
+
+    const long parsedValue =
+        std::wcstol(
+            text,
+            &endPointer,
+            10
+        );
+
+    if (endPointer == text)
+        return false;
+
+    while (
+        endPointer &&
+        *endPointer != L'\0' &&
+        std::iswspace(*endPointer)
+        )
+    {
+        ++endPointer;
+    }
+
+    if (
+        !endPointer ||
+        *endPointer != L'\0'
+        )
+    {
+        return false;
+    }
+
+    if (
+        parsedValue <
+        MINIMUM_BATTLE_LIMIT ||
+        parsedValue >
+        MAXIMUM_BATTLE_LIMIT
+        )
+    {
+        return false;
+    }
+
+    result =
+        static_cast<int32_t>(
+            parsedValue
+            );
+
+    return true;
+}
+
+
+static ConfigurationResult LoadBattleLimit(
+    int32_t& battleLimit
+)
+{
+    battleLimit = DEFAULT_BATTLE_LIMIT;
+
+    std::wstring iniPath;
+
+    if (
+        !BuildModuleFilePath(
+            L"CustomBattleLimit.ini",
+            iniPath
+        )
+        )
+    {
+        return ConfigurationResult::Invalid;
+    }
+
+    const DWORD attributes =
+        GetFileAttributesW(
+            iniPath.c_str()
+        );
+
+    if (attributes == INVALID_FILE_ATTRIBUTES)
+    {
+        return ConfigurationResult::FileNotFound;
+    }
+
+    if (
+        (attributes &
+            FILE_ATTRIBUTE_DIRECTORY) != 0
+        )
+    {
+        return ConfigurationResult::Invalid;
+    }
+
+    wchar_t valueBuffer[128]{};
+
+    const DWORD charactersRead =
+        GetPrivateProfileStringW(
+            L"CustomBattleLimit",
+            L"Limit",
+            L"",
+            valueBuffer,
+            static_cast<DWORD>(
+                std::size(valueBuffer)
+                ),
+            iniPath.c_str()
+        );
+
+    if (charactersRead == 0)
+        return ConfigurationResult::Invalid;
+
+    int32_t parsedLimit =
+        DEFAULT_BATTLE_LIMIT;
+
+    if (
+        !ParseBattleLimit(
+            valueBuffer,
+            parsedLimit
+        )
+        )
+    {
+        return ConfigurationResult::Invalid;
+    }
+
+    battleLimit = parsedLimit;
+
+    return ConfigurationResult::Valid;
 }
 
 
@@ -187,7 +527,8 @@ static bool GetTextSection(
 
     auto* ntHeaders =
         reinterpret_cast<IMAGE_NT_HEADERS*>(
-            moduleBase + dosHeader->e_lfanew
+            moduleBase +
+            dosHeader->e_lfanew
             );
 
     if (
@@ -228,7 +569,8 @@ static bool GetTextSection(
 
         const size_t sectionSize =
             static_cast<size_t>(
-                sectionHeader[index].Misc.VirtualSize
+                sectionHeader[index]
+                .Misc.VirtualSize
                 );
 
         if (sectionSize == 0)
@@ -236,7 +578,8 @@ static bool GetTextSection(
 
         result.address =
             moduleBase +
-            sectionHeader[index].VirtualAddress;
+            sectionHeader[index]
+            .VirtualAddress;
 
         result.size = sectionSize;
 
@@ -248,7 +591,7 @@ static bool GetTextSection(
 
 
 // =========================================================
-// Safe pattern scan
+// Pattern scan
 // =========================================================
 
 static BYTE* FindPattern(
@@ -271,13 +614,13 @@ static BYTE* FindPattern(
     }
 
     BYTE* firstMatch = nullptr;
-
     size_t currentOffset = 0;
 
     while (currentOffset < section.size)
     {
         BYTE* currentAddress =
-            section.address + currentOffset;
+            section.address +
+            currentOffset;
 
         MEMORY_BASIC_INFORMATION memoryInfo{};
 
@@ -311,15 +654,15 @@ static BYTE* FindPattern(
             memoryInfo.State == MEM_COMMIT;
 
         const bool inaccessible =
-            (memoryInfo.Protect & PAGE_NOACCESS) != 0 ||
-            (memoryInfo.Protect & PAGE_GUARD) != 0;
+            (memoryInfo.Protect &
+                PAGE_NOACCESS) != 0 ||
+            (memoryInfo.Protect &
+                PAGE_GUARD) != 0;
 
         if (committed && !inaccessible)
         {
-            BYTE* scanStart = currentAddress;
-
-            if (scanStart < section.address)
-                scanStart = section.address;
+            BYTE* scanStart =
+                currentAddress;
 
             const size_t regionSize =
                 static_cast<size_t>(
@@ -329,7 +672,8 @@ static BYTE* FindPattern(
             if (regionSize >= patternSize)
             {
                 const size_t lastOffset =
-                    regionSize - patternSize;
+                    regionSize -
+                    patternSize;
 
                 for (
                     size_t offset = 0;
@@ -351,7 +695,8 @@ static BYTE* FindPattern(
                         ++matchCount;
 
                         if (!firstMatch)
-                            firstMatch = candidate;
+                            firstMatch =
+                            candidate;
                     }
                 }
             }
@@ -362,7 +707,8 @@ static BYTE* FindPattern(
 
         currentOffset =
             static_cast<size_t>(
-                regionEnd - section.address
+                regionEnd -
+                section.address
                 );
     }
 
@@ -396,7 +742,9 @@ static void AppendUInt64(
     {
         destination.push_back(
             static_cast<BYTE>(
-                (value >> (index * 8)) & 0xFF
+                (value >>
+                    (index * 8)) &
+                0xFF
                 )
         );
     }
@@ -408,12 +756,12 @@ static void AppendAbsoluteJump(
     const void* destinationAddress
 )
 {
-    // jmp qword ptr [rip+0]
     AppendBytes(
         destination,
         {
             0xFF, 0x25,
-            0x00, 0x00, 0x00, 0x00
+            0x00, 0x00,
+            0x00, 0x00
         }
     );
 
@@ -464,18 +812,14 @@ static HookResult InstallCustomBattleHook(
 
     if (
         !targetAddress ||
-        battleLimit < 51 ||
-        battleLimit > 5000
+        battleLimit <
+        MINIMUM_BATTLE_LIMIT ||
+        battleLimit >
+        MAXIMUM_BATTLE_LIMIT
         )
     {
         return HookResult::InvalidArguments;
     }
-
-    // Original instructions:
-    //
-    // 8B 81 FC 13 00 00    mov eax,[rcx+13FC]
-    // 39 41 38             cmp [rcx+38],eax
-    // 0F 8C xx xx xx xx    jl originalTarget
 
     constexpr std::array<BYTE, 11>
         expectedBeginning =
@@ -544,7 +888,8 @@ static HookResult InstallCustomBattleHook(
         caveCode,
         {
             0xC7, 0x81,
-            0xFC, 0x13, 0x00, 0x00
+            0xFC, 0x13,
+            0x00, 0x00
         }
     );
 
@@ -561,19 +906,22 @@ static HookResult InstallCustomBattleHook(
 
     caveCode.push_back(
         static_cast<BYTE>(
-            (unsignedLimit >> 8) & 0xFF
+            (unsignedLimit >> 8) &
+            0xFF
             )
     );
 
     caveCode.push_back(
         static_cast<BYTE>(
-            (unsignedLimit >> 16) & 0xFF
+            (unsignedLimit >> 16) &
+            0xFF
             )
     );
 
     caveCode.push_back(
         static_cast<BYTE>(
-            (unsignedLimit >> 24) & 0xFF
+            (unsignedLimit >> 24) &
+            0xFF
             )
     );
 
@@ -582,7 +930,8 @@ static HookResult InstallCustomBattleHook(
         caveCode,
         {
             0x8B, 0x81,
-            0xFC, 0x13, 0x00, 0x00
+            0xFC, 0x13,
+            0x00, 0x00
         }
     );
 
@@ -594,10 +943,7 @@ static HookResult InstallCustomBattleHook(
         }
     );
 
-    // jge +14
-    //
-    // If count >= limit, skip the first absolute jump
-    // and continue through the original non-create path.
+    // Skip the allowed branch when count >= limit.
     AppendBytes(
         caveCode,
         {
@@ -605,15 +951,11 @@ static HookResult InstallCustomBattleHook(
         }
     );
 
-    // Original JL destination:
-    // count < limit, creation is allowed.
     AppendAbsoluteJump(
         caveCode,
         originalBranchTarget
     );
 
-    // Original fall-through:
-    // count >= limit.
     AppendAbsoluteJump(
         caveCode,
         returnAddress
@@ -624,7 +966,8 @@ static HookResult InstallCustomBattleHook(
             VirtualAlloc(
                 nullptr,
                 caveCode.size(),
-                MEM_COMMIT | MEM_RESERVE,
+                MEM_COMMIT |
+                MEM_RESERVE,
                 PAGE_READWRITE
             )
             );
@@ -691,8 +1034,6 @@ static HookResult InstallCustomBattleHook(
         codeCave
     );
 
-    // The absolute jump occupies 14 bytes.
-    // The original block is 15 bytes.
     targetPatch.push_back(0x90);
 
     if (
@@ -710,7 +1051,6 @@ static HookResult InstallCustomBattleHook(
             InvalidArguments;
     }
 
-    // Recheck immediately before writing.
     if (
         std::memcmp(
             targetAddress,
@@ -770,7 +1110,6 @@ static HookResult InstallCustomBattleHook(
         ) != 0
         )
     {
-        // Best-effort rollback.
         std::memcpy(
             targetAddress,
             originalBytes.data(),
@@ -851,36 +1190,58 @@ static HookResult InstallCustomBattleHook(
 
 DWORD WINAPI MainThread(LPVOID)
 {
-    std::ofstream log(
-        "CustomBattleLimit.log",
-        std::ios::app
-    );
 
-    if (!log.is_open())
-        return 0;
-
+    ResetLogFile();
     WriteLogLine(
-        log,
         "----------------------------------------"
     );
 
     WriteLogLine(
-        log,
-        "CustomBattleLimit proxy loaded successfully."
+        std::string("Mod version: ") +
+        MOD_VERSION
     );
 
     WriteLogLine(
-        log,
         "Safety mode: fail-closed."
     );
 
-    constexpr int32_t configuredLimit = 500;
+    int32_t configuredLimit =
+        DEFAULT_BATTLE_LIMIT;
 
-    log << "Configured battle limit: "
-        << configuredLimit
-        << '\n';
+    const ConfigurationResult
+        configurationResult =
+        LoadBattleLimit(
+            configuredLimit
+        );
 
-    log.flush();
+    switch (configurationResult)
+    {
+    case ConfigurationResult::FileNotFound:
+        WriteLogLine(
+            "Configuration file not found. Using default limit: 250."
+        );
+        break;
+
+    case ConfigurationResult::Valid:
+        WriteLogLine(
+            "Configuration file loaded successfully."
+        );
+        break;
+
+    case ConfigurationResult::Invalid:
+        configuredLimit =
+            DEFAULT_BATTLE_LIMIT;
+
+        WriteLogLine(
+            "WARNING: Invalid configuration value. Using default limit: 250."
+        );
+        break;
+    }
+
+    WriteLogLine(
+        "Configured battle limit: " +
+        std::to_string(configuredLimit)
+    );
 
     HMODULE executableModule =
         GetModuleHandleW(nullptr);
@@ -888,12 +1249,10 @@ DWORD WINAPI MainThread(LPVOID)
     if (!executableModule)
     {
         WriteLogLine(
-            log,
             "ERROR: Could not obtain the main executable module."
         );
 
         WriteLogLine(
-            log,
             "No memory was modified."
         );
 
@@ -910,12 +1269,10 @@ DWORD WINAPI MainThread(LPVOID)
         )
     {
         WriteLogLine(
-            log,
             "ERROR: Could not locate the executable .text section."
         );
 
         WriteLogLine(
-            log,
             "No memory was modified."
         );
 
@@ -943,11 +1300,10 @@ DWORD WINAPI MainThread(LPVOID)
             matchCount
         );
 
-    log << "Pattern matches found: "
-        << matchCount
-        << '\n';
-
-    log.flush();
+    WriteLogLine(
+        "Pattern matches found: " +
+        std::to_string(matchCount)
+    );
 
     if (
         matchCount != 1 ||
@@ -955,17 +1311,14 @@ DWORD WINAPI MainThread(LPVOID)
         )
     {
         WriteLogLine(
-            log,
             "ERROR: The supported pattern was not found exactly once."
         );
 
         WriteLogLine(
-            log,
             "This game build will not be patched."
         );
 
         WriteLogLine(
-            log,
             "No memory was modified."
         );
 
@@ -985,20 +1338,15 @@ DWORD WINAPI MainThread(LPVOID)
     const uintptr_t relativeOffset =
         matchAddress - moduleBase;
 
-    log << "Pattern address: 0x"
-        << std::hex
-        << std::uppercase
-        << matchAddress
-        << '\n';
+    //WriteLogLine(
+    //    "Pattern address: " +
+    //    ToHexString(matchAddress)
+    //);
 
-    log << "Relative executable offset: 0x"
-        << std::hex
-        << std::uppercase
-        << relativeOffset
-        << '\n';
-
-    log << std::dec;
-    log.flush();
+    //WriteLogLine(
+    //    "Relative executable offset: " +
+    //    ToHexString(relativeOffset)
+    //);
 
     HookInformation hookInformation{};
 
@@ -1013,115 +1361,98 @@ DWORD WINAPI MainThread(LPVOID)
     {
     case HookResult::Success:
         WriteLogLine(
-            log,
             "Custom Battle limit hook installed successfully."
         );
 
         WriteLogLine(
-            log,
-            "The runtime limit will be set to 500 when the game checks it."
+            "The runtime limit will be set to " +
+            std::to_string(configuredLimit) +
+            " when the game checks it."
         );
         break;
 
     case HookResult::InvalidArguments:
         WriteLogLine(
-            log,
             "ERROR: Invalid hook arguments."
         );
 
         WriteLogLine(
-            log,
             "No memory was modified."
         );
         break;
 
     case HookResult::UnexpectedTargetBytes:
         WriteLogLine(
-            log,
             "ERROR: The target instruction bytes were not exactly as expected."
         );
 
         WriteLogLine(
-            log,
             "No memory was modified."
         );
         break;
 
     case HookResult::InvalidBranchInstruction:
         WriteLogLine(
-            log,
             "ERROR: The expected conditional branch was not present."
         );
 
         WriteLogLine(
-            log,
             "No memory was modified."
         );
         break;
 
     case HookResult::AllocationFailed:
         WriteLogLine(
-            log,
-            "ERROR: Could not allocate executable hook memory."
+            "ERROR: Could not allocate hook memory."
         );
 
         WriteLogLine(
-            log,
             "No game code was modified."
         );
         break;
 
     case HookResult::CaveProtectionFailed:
         WriteLogLine(
-            log,
             "ERROR: Could not mark the hook memory as executable."
         );
 
         WriteLogLine(
-            log,
             "No game code was modified."
         );
         break;
 
     case HookResult::TargetProtectionFailed:
         WriteLogLine(
-            log,
             "ERROR: Windows refused access to the target code."
         );
 
         WriteLogLine(
-            log,
             "No game code was modified."
         );
         break;
 
     case HookResult::CaveVerificationFailed:
         WriteLogLine(
-            log,
             "ERROR: Hook code verification failed."
         );
 
         WriteLogLine(
-            log,
             "No game code was modified."
         );
         break;
 
     case HookResult::TargetVerificationFailed:
         WriteLogLine(
-            log,
             "ERROR: Target patch verification failed."
         );
 
         WriteLogLine(
-            log,
             "A rollback to the original bytes was attempted."
         );
         break;
 
     case HookResult::TargetProtectionRestoreFailed:
         WriteLogLine(
-            log,
             "WARNING: The hook was installed, but the original page protection could not be restored."
         );
         break;
@@ -1130,22 +1461,22 @@ DWORD WINAPI MainThread(LPVOID)
     if (
         result == HookResult::Success ||
         result ==
-        HookResult::TargetProtectionRestoreFailed
+        HookResult::
+        TargetProtectionRestoreFailed
         )
     {
-        log << "Hook memory address: 0x"
-            << std::hex
-            << std::uppercase
-            << reinterpret_cast<uintptr_t>(
-                hookInformation.codeCaveAddress
-                )
-            << '\n';
-
-        log.flush();
+        //WriteLogLine(
+        //    "Hook memory address: " +
+        //    ToHexString(
+        //        reinterpret_cast<uintptr_t>(
+        //            hookInformation
+        //            .codeCaveAddress
+        //            )
+        //    )
+        //);
     }
 
     WriteLogLine(
-        log,
         "Initialization finished."
     );
 
@@ -1165,6 +1496,8 @@ BOOL APIENTRY DllMain(
 {
     if (reason == DLL_PROCESS_ATTACH)
     {
+        g_thisModule = module;
+
         DisableThreadLibraryCalls(module);
 
         HANDLE threadHandle =

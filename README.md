@@ -103,7 +103,9 @@ The proxy DLL exports the XInput functions required by the game and forwards the
 
 This is an unofficial fan-made project and is not affiliated with or endorsed by Bandai Namco Entertainment, Spike Chunsoft, Toei Animation, or any other rights holder.
 
-No game files, copyrighted assets, proprietary source code, or original game binaries are included in this repository.
+No copyrighted game assets, proprietary game source code, original game binaries, or files extracted from the game are included in this repository.
+
+This project is intended for non-commercial use only. It does not bypass DRM, anti-cheat systems, paid content, or online restrictions, and is not intended for competitive or ranked online play.
 
 ## License
 

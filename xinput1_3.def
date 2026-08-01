@@ -1,5 +1,5 @@
 LIBRARY xinput1_3
 
 EXPORTS
-    XInputGetState @2 NONAME
-    XInputSetState @3 NONAME
+    XInputGetState @2
+    XInputSetState @3

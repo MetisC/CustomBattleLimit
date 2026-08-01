@@ -18,7 +18,7 @@
 // Constants
 // =========================================================
 
-constexpr const char* MOD_VERSION = "1.0.0";
+constexpr const char* MOD_VERSION = "1.0.2";
 
 constexpr int32_t DEFAULT_BATTLE_LIMIT = 250;
 constexpr int32_t MINIMUM_BATTLE_LIMIT = 51;
@@ -824,7 +824,7 @@ static HookResult InstallCustomBattleHook(
     constexpr std::array<BYTE, 11>
         expectedBeginning =
     {
-        0x8B, 0x81, 0xFC, 0x13,
+        0x8B, 0x81, 0x14, 0x14,
         0x00, 0x00,
 
         0x39, 0x41, 0x38,
@@ -888,7 +888,7 @@ static HookResult InstallCustomBattleHook(
         caveCode,
         {
             0xC7, 0x81,
-            0xFC, 0x13,
+            0x14, 0x14,
             0x00, 0x00
         }
     );
@@ -930,7 +930,7 @@ static HookResult InstallCustomBattleHook(
         caveCode,
         {
             0x8B, 0x81,
-            0xFC, 0x13,
+            0x14, 0x14,
             0x00, 0x00
         }
     );
@@ -1282,7 +1282,7 @@ DWORD WINAPI MainThread(LPVOID)
     constexpr std::array<BYTE, 10>
         searchPattern =
     {
-        0x8B, 0x81, 0xFC, 0x13,
+        0x8B, 0x81, 0x14, 0x14,
         0x00, 0x00,
 
         0x39, 0x41, 0x38,

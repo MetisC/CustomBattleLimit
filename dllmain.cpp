@@ -18,7 +18,16 @@
 // Constants
 // =========================================================
 
-constexpr const char* MOD_VERSION = "1.0.2";
+constexpr const char* MOD_VERSION = "1.0.3";
+
+// Offset of the battle limit field inside the object compared
+// at the patched site. Changes between game updates:
+// 0x13FC (1.0.0) -> 0x1414 (1.0.2) -> 0x1424 (1.0.3).
+constexpr uint32_t BATTLE_LIMIT_FIELD_OFFSET = 0x1424;
+constexpr BYTE LIMIT_OFFSET_B0 =
+static_cast<BYTE>(BATTLE_LIMIT_FIELD_OFFSET & 0xFF);
+constexpr BYTE LIMIT_OFFSET_B1 =
+static_cast<BYTE>((BATTLE_LIMIT_FIELD_OFFSET >> 8) & 0xFF);
 
 constexpr int32_t DEFAULT_BATTLE_LIMIT = 250;
 constexpr int32_t MINIMUM_BATTLE_LIMIT = 51;
@@ -824,7 +833,7 @@ static HookResult InstallCustomBattleHook(
     constexpr std::array<BYTE, 11>
         expectedBeginning =
     {
-        0x8B, 0x81, 0x14, 0x14,
+        0x8B, 0x81, LIMIT_OFFSET_B0, LIMIT_OFFSET_B1,
         0x00, 0x00,
 
         0x39, 0x41, 0x38,
@@ -883,12 +892,12 @@ static HookResult InstallCustomBattleHook(
     std::vector<BYTE> caveCode;
     caveCode.reserve(64);
 
-    // mov dword ptr [rcx+13FC], battleLimit
+    // mov dword ptr [rcx+BATTLE_LIMIT_FIELD_OFFSET], battleLimit
     AppendBytes(
         caveCode,
         {
             0xC7, 0x81,
-            0x14, 0x14,
+            LIMIT_OFFSET_B0, LIMIT_OFFSET_B1,
             0x00, 0x00
         }
     );
@@ -925,12 +934,12 @@ static HookResult InstallCustomBattleHook(
             )
     );
 
-    // mov eax,[rcx+13FC]
+    // mov eax,[rcx+BATTLE_LIMIT_FIELD_OFFSET]
     AppendBytes(
         caveCode,
         {
             0x8B, 0x81,
-            0x14, 0x14,
+            LIMIT_OFFSET_B0, LIMIT_OFFSET_B1,
             0x00, 0x00
         }
     );
@@ -1282,7 +1291,7 @@ DWORD WINAPI MainThread(LPVOID)
     constexpr std::array<BYTE, 10>
         searchPattern =
     {
-        0x8B, 0x81, 0x14, 0x14,
+        0x8B, 0x81, LIMIT_OFFSET_B0, LIMIT_OFFSET_B1,
         0x00, 0x00,
 
         0x39, 0x41, 0x38,

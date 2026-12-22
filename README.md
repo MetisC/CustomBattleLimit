@@ -13,7 +13,8 @@ The default limit is **250**. An optional configuration file allows any value be
 - The displayed counter updates automatically.
 - No Cheat Engine, external injector, or mod loader is required.
 - The configuration file is optional.
-- Uses fail-closed behaviour: if the expected game code is not found exactly once, no patch is applied.
+- Finds the limit automatically at startup, so most game updates should not need a new version of the mod.
+- Uses fail-closed behaviour: if the limit cannot be identified with certainty, no patch is applied.
 
 ## Installation
 
@@ -70,11 +71,11 @@ Existing Custom Battles are not deleted. However, after removing the mod, the or
 
 ## Compatibility
 
-The mod locates the relevant game code at runtime rather than relying on one fixed memory address.
+The mod does not rely on fixed addresses or offsets. At startup it looks for two independent clues in the game code: the places that compare the number of saved battles with the limit, and the place that sets the original limit. Both must point to the same value.
 
-Game updates may still change the internal code or object layout. If the expected code is no longer found exactly once, the mod does not apply any patch and the game continues using its original limit.
+A game update that reworks Custom Battles may still break the detection. If the clues are missing or ambiguous, the mod does not apply any patch and the game continues using its original limit. The mod also does nothing if the original limit is already equal to or higher than the configured one.
 
-The generated `CustomBattleLimit.log` can be used to confirm whether initialization succeeded.
+The generated `CustomBattleLimit.log` can be used to confirm whether initialization succeeded. If the check hook was applied, the log also records the first time the game checks the limit.
 
 ## Warning
 

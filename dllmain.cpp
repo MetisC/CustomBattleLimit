@@ -1,8 +1,8 @@
 #include "pch.h"
+#include "LimitDetector.h"
 #include <windows.h>
 #include <Xinput.h>
 
-#include <array>
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
@@ -18,16 +18,7 @@
 // Constants
 // =========================================================
 
-constexpr const char* MOD_VERSION = "1.0.3";
-
-// Offset of the battle limit field inside the object compared
-// at the patched site. Changes between game updates:
-// 0x13FC (1.0.0) -> 0x1414 (1.0.2) -> 0x1424 (1.0.3).
-constexpr uint32_t BATTLE_LIMIT_FIELD_OFFSET = 0x1424;
-constexpr BYTE LIMIT_OFFSET_B0 =
-static_cast<BYTE>(BATTLE_LIMIT_FIELD_OFFSET & 0xFF);
-constexpr BYTE LIMIT_OFFSET_B1 =
-static_cast<BYTE>((BATTLE_LIMIT_FIELD_OFFSET >> 8) & 0xFF);
+constexpr const char* MOD_VERSION = "1.1.0";
 
 constexpr int32_t DEFAULT_BATTLE_LIMIT = 250;
 constexpr int32_t MINIMUM_BATTLE_LIMIT = 51;
@@ -600,37 +591,23 @@ static bool GetTextSection(
 
 
 // =========================================================
-// Pattern scan
+// Game code lookup
 // =========================================================
 
-static BYTE* FindPattern(
-    const MemorySection& section,
-    const BYTE* pattern,
-    size_t patternSize,
-    size_t& matchCount
+static std::vector<CodeRange> GetReadableRanges(
+    const MemorySection& section
 )
 {
-    matchCount = 0;
+    std::vector<CodeRange> ranges;
 
-    if (
-        !section.address ||
-        !pattern ||
-        patternSize == 0 ||
-        section.size < patternSize
-        )
+    BYTE* const sectionEnd =
+        section.address +
+        section.size;
+
+    BYTE* currentAddress = section.address;
+
+    while (currentAddress < sectionEnd)
     {
-        return nullptr;
-    }
-
-    BYTE* firstMatch = nullptr;
-    size_t currentOffset = 0;
-
-    while (currentOffset < section.size)
-    {
-        BYTE* currentAddress =
-            section.address +
-            currentOffset;
-
         MEMORY_BASIC_INFORMATION memoryInfo{};
 
         const SIZE_T queryResult =
@@ -643,21 +620,17 @@ static BYTE* FindPattern(
         if (queryResult == 0)
             break;
 
-        BYTE* regionStart =
+        BYTE* regionEnd =
             reinterpret_cast<BYTE*>(
                 memoryInfo.BaseAddress
-                );
-
-        BYTE* regionEnd =
-            regionStart +
+                ) +
             memoryInfo.RegionSize;
-
-        BYTE* sectionEnd =
-            section.address +
-            section.size;
 
         if (regionEnd > sectionEnd)
             regionEnd = sectionEnd;
+
+        if (regionEnd <= currentAddress)
+            break;
 
         const bool committed =
             memoryInfo.State == MEM_COMMIT;
@@ -670,58 +643,49 @@ static BYTE* FindPattern(
 
         if (committed && !inaccessible)
         {
-            BYTE* scanStart =
-                currentAddress;
-
-            const size_t regionSize =
-                static_cast<size_t>(
-                    regionEnd - scanStart
-                    );
-
-            if (regionSize >= patternSize)
+            // Regions that only differ in their protection are
+            // still contiguous code.
+            if (
+                !ranges.empty() &&
+                ranges.back().end == currentAddress
+                )
             {
-                const size_t lastOffset =
-                    regionSize -
-                    patternSize;
-
-                for (
-                    size_t offset = 0;
-                    offset <= lastOffset;
-                    ++offset
-                    )
-                {
-                    BYTE* candidate =
-                        scanStart + offset;
-
-                    if (
-                        std::memcmp(
-                            candidate,
-                            pattern,
-                            patternSize
-                        ) == 0
-                        )
-                    {
-                        ++matchCount;
-
-                        if (!firstMatch)
-                            firstMatch =
-                            candidate;
-                    }
-                }
+                ranges.back().end = regionEnd;
+            }
+            else
+            {
+                ranges.push_back(
+                    { currentAddress, regionEnd }
+                );
             }
         }
 
-        if (regionEnd <= currentAddress)
-            break;
-
-        currentOffset =
-            static_cast<size_t>(
-                regionEnd -
-                section.address
-                );
+        currentAddress = regionEnd;
     }
 
-    return firstMatch;
+    return ranges;
+}
+
+
+static const uint8_t* FindFunctionStart(
+    const uint8_t* address
+)
+{
+    DWORD64 imageBase = 0;
+
+    const RUNTIME_FUNCTION* function =
+        RtlLookupFunctionEntry(
+            reinterpret_cast<DWORD64>(address),
+            &imageBase,
+            nullptr
+        );
+
+    if (!function)
+        return nullptr;
+
+    return reinterpret_cast<const uint8_t*>(
+        imageBase + function->BeginAddress
+        );
 }
 
 
@@ -739,6 +703,24 @@ static void AppendBytes(
         bytes.begin(),
         bytes.end()
     );
+}
+
+
+static void AppendUInt32(
+    std::vector<BYTE>& destination,
+    uint32_t value
+)
+{
+    for (size_t index = 0; index < 4; ++index)
+    {
+        destination.push_back(
+            static_cast<BYTE>(
+                (value >>
+                    (index * 8)) &
+                0xFF
+                )
+        );
+    }
 }
 
 
@@ -784,94 +766,274 @@ static void AppendAbsoluteJump(
 
 
 // =========================================================
-// Hook installation
+// Game code patching
 // =========================================================
 
-enum class HookResult
+enum class PatchResult
 {
     Success,
     InvalidArguments,
     UnexpectedTargetBytes,
-    InvalidBranchInstruction,
     AllocationFailed,
     CaveProtectionFailed,
-    TargetProtectionFailed,
     CaveVerificationFailed,
+    TargetProtectionFailed,
     TargetVerificationFailed,
     TargetProtectionRestoreFailed
 };
 
 
-struct HookInformation
+static bool IsPatchActive(PatchResult result)
 {
-    BYTE* targetAddress = nullptr;
-    BYTE* codeCaveAddress = nullptr;
-    BYTE* originalBranchTarget = nullptr;
-    BYTE* returnAddress = nullptr;
-};
+    return
+        result == PatchResult::Success ||
+        result ==
+        PatchResult::
+        TargetProtectionRestoreFailed;
+}
 
 
-static HookResult InstallCustomBattleHook(
+// Nothing is written unless the target still contains the
+// expected bytes. A failed write is rolled back.
+static PatchResult ReplaceGameCode(
     BYTE* targetAddress,
-    int32_t battleLimit,
-    HookInformation& information
+    const std::vector<BYTE>& expectedBytes,
+    const std::vector<BYTE>& newBytes
 )
 {
-    information = {};
-
     if (
         !targetAddress ||
-        battleLimit <
-        MINIMUM_BATTLE_LIMIT ||
-        battleLimit >
-        MAXIMUM_BATTLE_LIMIT
+        expectedBytes.empty() ||
+        expectedBytes.size() != newBytes.size()
         )
     {
-        return HookResult::InvalidArguments;
+        return PatchResult::InvalidArguments;
     }
-
-    constexpr std::array<BYTE, 11>
-        expectedBeginning =
-    {
-        0x8B, 0x81, LIMIT_OFFSET_B0, LIMIT_OFFSET_B1,
-        0x00, 0x00,
-
-        0x39, 0x41, 0x38,
-
-        0x0F, 0x8C
-    };
 
     if (
         std::memcmp(
             targetAddress,
-            expectedBeginning.data(),
-            expectedBeginning.size()
+            expectedBytes.data(),
+            expectedBytes.size()
         ) != 0
         )
     {
-        return HookResult::
+        return PatchResult::
             UnexpectedTargetBytes;
     }
 
-    constexpr size_t overwrittenSize = 15;
-
-    std::array<BYTE, overwrittenSize>
-        originalBytes{};
-
-    std::memcpy(
-        originalBytes.data(),
-        targetAddress,
-        overwrittenSize
-    );
+    DWORD oldProtection = 0;
 
     if (
-        originalBytes[9] != 0x0F ||
-        originalBytes[10] != 0x8C
+        !VirtualProtect(
+            targetAddress,
+            newBytes.size(),
+            PAGE_EXECUTE_READWRITE,
+            &oldProtection
+        )
         )
     {
-        return HookResult::
-            InvalidBranchInstruction;
+        return PatchResult::
+            TargetProtectionFailed;
     }
+
+    std::memcpy(
+        targetAddress,
+        newBytes.data(),
+        newBytes.size()
+    );
+
+    const bool written =
+        std::memcmp(
+            targetAddress,
+            newBytes.data(),
+            newBytes.size()
+        ) == 0;
+
+    if (!written)
+    {
+        std::memcpy(
+            targetAddress,
+            expectedBytes.data(),
+            expectedBytes.size()
+        );
+    }
+
+    FlushInstructionCache(
+        GetCurrentProcess(),
+        targetAddress,
+        newBytes.size()
+    );
+
+    DWORD ignoredProtection = 0;
+
+    const bool protectionRestored =
+        VirtualProtect(
+            targetAddress,
+            newBytes.size(),
+            oldProtection,
+            &ignoredProtection
+        ) != FALSE;
+
+    if (!written)
+    {
+        return PatchResult::
+            TargetVerificationFailed;
+    }
+
+    if (!protectionRestored)
+    {
+        return PatchResult::
+            TargetProtectionRestoreFailed;
+    }
+
+    return PatchResult::Success;
+}
+
+
+// =========================================================
+// Patch 1: default limit
+// =========================================================
+
+// The constructor stores this value in every new object, so
+// changing it is enough for all the checks in the game.
+static PatchResult PatchDefaultLimit(
+    const LimitCandidate& battleLimit,
+    int32_t newLimit
+)
+{
+    std::vector<BYTE> originalValue;
+
+    AppendUInt32(
+        originalValue,
+        static_cast<uint32_t>(
+            battleLimit.defaultLimit
+            )
+    );
+
+    std::vector<BYTE> newValue;
+
+    AppendUInt32(
+        newValue,
+        static_cast<uint32_t>(newLimit)
+    );
+
+    return ReplaceGameCode(
+        const_cast<BYTE*>(
+            battleLimit.defaultLimitAddress
+            ),
+        originalValue,
+        newValue
+    );
+}
+
+
+// =========================================================
+// Patch 2: hook in one of the checks
+//
+// Also covers objects created before patch 1 was applied.
+// =========================================================
+
+// Limit stored in the object when the hook ran for the first
+// time, or 0 if it has not run yet. Written by the hook.
+static volatile LONG g_limitAtFirstCheck = 0;
+
+
+static std::vector<BYTE> BuildLimitCheckCode(
+    const LimitCandidate& battleLimit
+)
+{
+    std::vector<BYTE> code;
+
+    // mov eax,[rcx+limit]
+    AppendBytes(
+        code,
+        {
+            0x8B, 0x81
+        }
+    );
+
+    AppendUInt32(
+        code,
+        battleLimit.limitOffset
+    );
+
+    // cmp [rcx+count],eax
+    AppendBytes(
+        code,
+        {
+            0x39, 0x41,
+            static_cast<BYTE>(
+                battleLimit.countOffset
+                )
+        }
+    );
+
+    return code;
+}
+
+
+// The hook only supports a check with these registers, followed
+// by a long jl to the code that allows creating the battle.
+static BYTE* FindHookTarget(
+    const LimitCandidate& battleLimit,
+    size_t& matchCount
+)
+{
+    std::vector<BYTE> expectedCode =
+        BuildLimitCheckCode(battleLimit);
+
+    AppendBytes(
+        expectedCode,
+        {
+            0x0F, 0x8C
+        }
+    );
+
+    matchCount = 0;
+    BYTE* firstMatch = nullptr;
+
+    for (const BYTE* check : battleLimit.checks)
+    {
+        if (
+            std::memcmp(
+                check,
+                expectedCode.data(),
+                expectedCode.size()
+            ) == 0
+            )
+        {
+            ++matchCount;
+
+            if (!firstMatch)
+                firstMatch =
+                const_cast<BYTE*>(check);
+        }
+    }
+
+    return
+        matchCount == 1
+        ? firstMatch
+        : nullptr;
+}
+
+
+// The target must come from FindHookTarget.
+static PatchResult InstallCustomBattleHook(
+    BYTE* targetAddress,
+    const LimitCandidate& battleLimit,
+    int32_t newLimit
+)
+{
+    if (!targetAddress)
+        return PatchResult::InvalidArguments;
+
+    constexpr size_t overwrittenSize = 15;
+
+    const std::vector<BYTE> originalBytes(
+        targetAddress,
+        targetAddress + overwrittenSize
+    );
 
     int32_t originalDisplacement = 0;
 
@@ -889,67 +1051,89 @@ static HookResult InstallCustomBattleHook(
         returnAddress +
         originalDisplacement;
 
-    std::vector<BYTE> caveCode;
-    caveCode.reserve(64);
-
-    // mov dword ptr [rcx+BATTLE_LIMIT_FIELD_OFFSET], battleLimit
-    AppendBytes(
-        caveCode,
-        {
-            0xC7, 0x81,
-            LIMIT_OFFSET_B0, LIMIT_OFFSET_B1,
-            0x00, 0x00
-        }
-    );
-
-    const uint32_t unsignedLimit =
-        static_cast<uint32_t>(
-            battleLimit
+    const uint64_t firstCheckAddress =
+        reinterpret_cast<uint64_t>(
+            &g_limitAtFirstCheck
             );
 
-    caveCode.push_back(
-        static_cast<BYTE>(
-            unsignedLimit & 0xFF
-            )
-    );
+    std::vector<BYTE> caveCode;
+    caveCode.reserve(96);
 
-    caveCode.push_back(
-        static_cast<BYTE>(
-            (unsignedLimit >> 8) &
-            0xFF
-            )
-    );
-
-    caveCode.push_back(
-        static_cast<BYTE>(
-            (unsignedLimit >> 16) &
-            0xFF
-            )
-    );
-
-    caveCode.push_back(
-        static_cast<BYTE>(
-            (unsignedLimit >> 24) &
-            0xFF
-            )
-    );
-
-    // mov eax,[rcx+BATTLE_LIMIT_FIELD_OFFSET]
+    // mov eax,[g_limitAtFirstCheck]
     AppendBytes(
         caveCode,
         {
-            0x8B, 0x81,
-            LIMIT_OFFSET_B0, LIMIT_OFFSET_B1,
-            0x00, 0x00
+            0xA1
         }
     );
 
-    // cmp [rcx+38],eax
+    AppendUInt64(
+        caveCode,
+        firstCheckAddress
+    );
+
+    // test eax,eax
+    // Skip the next two instructions after the first check.
     AppendBytes(
         caveCode,
         {
-            0x39, 0x41, 0x38
+            0x85, 0xC0,
+            0x75, 0x0F
         }
+    );
+
+    // mov eax,[rcx+limit]
+    AppendBytes(
+        caveCode,
+        {
+            0x8B, 0x81
+        }
+    );
+
+    AppendUInt32(
+        caveCode,
+        battleLimit.limitOffset
+    );
+
+    // mov [g_limitAtFirstCheck],eax
+    AppendBytes(
+        caveCode,
+        {
+            0xA3
+        }
+    );
+
+    AppendUInt64(
+        caveCode,
+        firstCheckAddress
+    );
+
+    // mov dword ptr [rcx+limit],newLimit
+    AppendBytes(
+        caveCode,
+        {
+            0xC7, 0x81
+        }
+    );
+
+    AppendUInt32(
+        caveCode,
+        battleLimit.limitOffset
+    );
+
+    AppendUInt32(
+        caveCode,
+        static_cast<uint32_t>(newLimit)
+    );
+
+    // Original check.
+    const std::vector<BYTE> limitCheckCode =
+        BuildLimitCheckCode(battleLimit);
+
+    caveCode.insert(
+        caveCode.end(),
+        limitCheckCode.begin(),
+        limitCheckCode.end()
     );
 
     // Skip the allowed branch when count >= limit.
@@ -982,7 +1166,7 @@ static HookResult InstallCustomBattleHook(
             );
 
     if (!codeCave)
-        return HookResult::AllocationFailed;
+        return PatchResult::AllocationFailed;
 
     std::memcpy(
         codeCave,
@@ -1004,7 +1188,7 @@ static HookResult InstallCustomBattleHook(
             MEM_RELEASE
         );
 
-        return HookResult::
+        return PatchResult::
             CaveVerificationFailed;
     }
 
@@ -1025,7 +1209,7 @@ static HookResult InstallCustomBattleHook(
             MEM_RELEASE
         );
 
-        return HookResult::
+        return PatchResult::
             CaveProtectionFailed;
     }
 
@@ -1045,151 +1229,142 @@ static HookResult InstallCustomBattleHook(
 
     targetPatch.push_back(0x90);
 
-    if (
-        targetPatch.size() !=
-        overwrittenSize
-        )
+    const PatchResult result =
+        ReplaceGameCode(
+            targetAddress,
+            originalBytes,
+            targetPatch
+        );
+
+    if (!IsPatchActive(result))
     {
         VirtualFree(
             codeCave,
             0,
             MEM_RELEASE
         );
-
-        return HookResult::
-            InvalidArguments;
     }
 
-    if (
-        std::memcmp(
-            targetAddress,
-            originalBytes.data(),
-            originalBytes.size()
-        ) != 0
-        )
+    return result;
+}
+
+
+// =========================================================
+// Log messages
+// =========================================================
+
+static std::string DescribeCandidate(
+    const LimitCandidate& candidate
+)
+{
+    return
+        "limit offset " +
+        ToHexString(candidate.limitOffset) +
+        ", count offset " +
+        ToHexString(candidate.countOffset) +
+        ", checks " +
+        std::to_string(candidate.checks.size()) +
+        ", default limit " +
+        (
+            candidate.defaultLimitAddress
+            ? std::to_string(candidate.defaultLimit)
+            : std::string("not identified")
+        );
+}
+
+
+static const char* DescribePatchError(
+    PatchResult result
+)
+{
+    switch (result)
     {
-        VirtualFree(
-            codeCave,
-            0,
-            MEM_RELEASE
-        );
+    case PatchResult::UnexpectedTargetBytes:
+        return "the target bytes changed before patching.";
 
-        return HookResult::
-            UnexpectedTargetBytes;
+    case PatchResult::AllocationFailed:
+        return "could not allocate hook memory.";
+
+    case PatchResult::CaveProtectionFailed:
+        return "could not mark the hook memory as executable.";
+
+    case PatchResult::CaveVerificationFailed:
+        return "hook code verification failed.";
+
+    case PatchResult::TargetProtectionFailed:
+        return "Windows refused access to the target code.";
+
+    case PatchResult::TargetVerificationFailed:
+        return "patch verification failed. A rollback to the original bytes was attempted.";
+
+    default:
+        return "invalid arguments.";
     }
+}
 
-    DWORD targetOldProtection = 0;
 
-    if (
-        !VirtualProtect(
-            targetAddress,
-            targetPatch.size(),
-            PAGE_EXECUTE_READWRITE,
-            &targetOldProtection
-        )
-        )
+static void LogPatchResult(
+    const std::string& patchName,
+    PatchResult result
+)
+{
+    if (result == PatchResult::Success)
     {
-        VirtualFree(
-            codeCave,
-            0,
-            MEM_RELEASE
+        WriteLogLine(
+            patchName +
+            " applied successfully."
         );
-
-        return HookResult::
-            TargetProtectionFailed;
     }
-
-    std::memcpy(
-        targetAddress,
-        targetPatch.data(),
-        targetPatch.size()
-    );
-
-    FlushInstructionCache(
-        GetCurrentProcess(),
-        targetAddress,
-        targetPatch.size()
-    );
-
-    if (
-        std::memcmp(
-            targetAddress,
-            targetPatch.data(),
-            targetPatch.size()
-        ) != 0
-        )
+    else if (IsPatchActive(result))
     {
-        std::memcpy(
-            targetAddress,
-            originalBytes.data(),
-            originalBytes.size()
+        WriteLogLine(
+            "WARNING: " +
+            patchName +
+            " applied, but the original page protection could not be restored."
         );
-
-        FlushInstructionCache(
-            GetCurrentProcess(),
-            targetAddress,
-            originalBytes.size()
-        );
-
-        DWORD ignoredProtection = 0;
-
-        VirtualProtect(
-            targetAddress,
-            originalBytes.size(),
-            targetOldProtection,
-            &ignoredProtection
-        );
-
-        VirtualFree(
-            codeCave,
-            0,
-            MEM_RELEASE
-        );
-
-        return HookResult::
-            TargetVerificationFailed;
     }
-
-    DWORD ignoredProtection = 0;
-
-    if (
-        !VirtualProtect(
-            targetAddress,
-            targetPatch.size(),
-            targetOldProtection,
-            &ignoredProtection
-        )
-        )
+    else
     {
-        information.targetAddress =
-            targetAddress;
-
-        information.codeCaveAddress =
-            codeCave;
-
-        information.originalBranchTarget =
-            originalBranchTarget;
-
-        information.returnAddress =
-            returnAddress;
-
-        return HookResult::
-            TargetProtectionRestoreFailed;
+        WriteLogLine(
+            "ERROR: " +
+            patchName +
+            " not applied: " +
+            DescribePatchError(result)
+        );
     }
+}
 
-    information.targetAddress =
-        targetAddress;
 
-    information.codeCaveAddress =
-        codeCave;
+// A successful patch does not prove that the game uses the new
+// limit. The first real check does, and it also shows whether
+// the default limit patch was applied in time.
+static void LogFirstLimitCheck(
+    int32_t configuredLimit
+)
+{
+    while (g_limitAtFirstCheck == 0)
+        Sleep(1000);
 
-    information.originalBranchTarget =
-        originalBranchTarget;
+    const LONG limitFound = g_limitAtFirstCheck;
 
-    information.returnAddress =
-        returnAddress;
-
-    return HookResult::Success;
+    if (limitFound == configuredLimit)
+    {
+        WriteLogLine(
+            "First limit check in game: the limit was already " +
+            std::to_string(limitFound) +
+            " (set by the default limit patch)."
+        );
+    }
+    else
+    {
+        WriteLogLine(
+            "First limit check in game: the limit was still " +
+            std::to_string(limitFound) +
+            ". The check hook changed it to " +
+            std::to_string(configuredLimit) +
+            "."
+        );
+    }
 }
 
 
@@ -1288,40 +1463,28 @@ DWORD WINAPI MainThread(LPVOID)
         return 0;
     }
 
-    constexpr std::array<BYTE, 10>
-        searchPattern =
-    {
-        0x8B, 0x81, LIMIT_OFFSET_B0, LIMIT_OFFSET_B1,
-        0x00, 0x00,
-
-        0x39, 0x41, 0x38,
-
-        0x0F
-    };
-
-    size_t matchCount = 0;
-
-    BYTE* match =
-        FindPattern(
-            textSection,
-            searchPattern.data(),
-            searchPattern.size(),
-            matchCount
+    const std::vector<LimitCandidate> candidates =
+        FindLimitCandidates(
+            GetReadableRanges(textSection),
+            FindFunctionStart
         );
 
-    WriteLogLine(
-        "Pattern matches found: " +
-        std::to_string(matchCount)
-    );
+    const LimitCandidate* battleLimit =
+        SelectBattleLimit(candidates);
 
-    if (
-        matchCount != 1 ||
-        !match
-        )
+    if (!battleLimit)
     {
         WriteLogLine(
-            "ERROR: The supported pattern was not found exactly once."
+            "ERROR: The battle limit could not be identified with certainty."
         );
+
+        for (const LimitCandidate& candidate : candidates)
+        {
+            WriteLogLine(
+                "Candidate: " +
+                DescribeCandidate(candidate)
+            );
+        }
 
         WriteLogLine(
             "This game build will not be patched."
@@ -1334,160 +1497,94 @@ DWORD WINAPI MainThread(LPVOID)
         return 0;
     }
 
-    const uintptr_t moduleBase =
-        reinterpret_cast<uintptr_t>(
-            executableModule
-            );
+    WriteLogLine(
+        "Battle limit found: " +
+        DescribeCandidate(*battleLimit)
+    );
 
-    const uintptr_t matchAddress =
-        reinterpret_cast<uintptr_t>(
-            match
-            );
-
-    const uintptr_t relativeOffset =
-        matchAddress - moduleBase;
-
-    //WriteLogLine(
-    //    "Pattern address: " +
-    //    ToHexString(matchAddress)
-    //);
-
-    //WriteLogLine(
-    //    "Relative executable offset: " +
-    //    ToHexString(relativeOffset)
-    //);
-
-    HookInformation hookInformation{};
-
-    const HookResult result =
-        InstallCustomBattleHook(
-            match,
-            configuredLimit,
-            hookInformation
-        );
-
-    switch (result)
+    if (battleLimit->defaultLimit >= configuredLimit)
     {
-    case HookResult::Success:
         WriteLogLine(
-            "Custom Battle limit hook installed successfully."
-        );
-
-        WriteLogLine(
-            "The runtime limit will be set to " +
-            std::to_string(configuredLimit) +
-            " when the game checks it."
-        );
-        break;
-
-    case HookResult::InvalidArguments:
-        WriteLogLine(
-            "ERROR: Invalid hook arguments."
+            "The original limit is not lower than the configured one."
         );
 
         WriteLogLine(
             "No memory was modified."
         );
-        break;
 
-    case HookResult::UnexpectedTargetBytes:
-        WriteLogLine(
-            "ERROR: The target instruction bytes were not exactly as expected."
+        return 0;
+    }
+
+    const PatchResult defaultLimitResult =
+        PatchDefaultLimit(
+            *battleLimit,
+            configuredLimit
         );
 
-        WriteLogLine(
-            "No memory was modified."
-        );
-        break;
+    LogPatchResult(
+        "Default limit patch",
+        defaultLimitResult
+    );
 
-    case HookResult::InvalidBranchInstruction:
-        WriteLogLine(
-            "ERROR: The expected conditional branch was not present."
-        );
+    size_t hookTargetCount = 0;
 
-        WriteLogLine(
-            "No memory was modified."
-        );
-        break;
-
-    case HookResult::AllocationFailed:
-        WriteLogLine(
-            "ERROR: Could not allocate hook memory."
+    BYTE* hookTarget =
+        FindHookTarget(
+            *battleLimit,
+            hookTargetCount
         );
 
-        WriteLogLine(
-            "No game code was modified."
-        );
-        break;
+    bool hookActive = false;
 
-    case HookResult::CaveProtectionFailed:
-        WriteLogLine(
-            "ERROR: Could not mark the hook memory as executable."
-        );
+    if (hookTarget)
+    {
+        const PatchResult hookResult =
+            InstallCustomBattleHook(
+                hookTarget,
+                *battleLimit,
+                configuredLimit
+            );
 
-        WriteLogLine(
-            "No game code was modified."
-        );
-        break;
-
-    case HookResult::TargetProtectionFailed:
-        WriteLogLine(
-            "ERROR: Windows refused access to the target code."
+        LogPatchResult(
+            "Check hook",
+            hookResult
         );
 
+        hookActive = IsPatchActive(hookResult);
+    }
+    else
+    {
         WriteLogLine(
-            "No game code was modified."
+            "Check hook skipped: supported checks found " +
+            std::to_string(hookTargetCount) +
+            ", expected 1."
         );
-        break;
-
-    case HookResult::CaveVerificationFailed:
-        WriteLogLine(
-            "ERROR: Hook code verification failed."
-        );
-
-        WriteLogLine(
-            "No game code was modified."
-        );
-        break;
-
-    case HookResult::TargetVerificationFailed:
-        WriteLogLine(
-            "ERROR: Target patch verification failed."
-        );
-
-        WriteLogLine(
-            "A rollback to the original bytes was attempted."
-        );
-        break;
-
-    case HookResult::TargetProtectionRestoreFailed:
-        WriteLogLine(
-            "WARNING: The hook was installed, but the original page protection could not be restored."
-        );
-        break;
     }
 
     if (
-        result == HookResult::Success ||
-        result ==
-        HookResult::
-        TargetProtectionRestoreFailed
+        hookActive ||
+        IsPatchActive(defaultLimitResult)
         )
     {
-        //WriteLogLine(
-        //    "Hook memory address: " +
-        //    ToHexString(
-        //        reinterpret_cast<uintptr_t>(
-        //            hookInformation
-        //            .codeCaveAddress
-        //            )
-        //    )
-        //);
+        WriteLogLine(
+            "The runtime limit will be " +
+            std::to_string(configuredLimit) +
+            "."
+        );
+    }
+    else
+    {
+        WriteLogLine(
+            "ERROR: No patch was applied. The game keeps its original limit."
+        );
     }
 
     WriteLogLine(
         "Initialization finished."
     );
+
+    if (hookActive)
+        LogFirstLimitCheck(configuredLimit);
 
     return 0;
 }
